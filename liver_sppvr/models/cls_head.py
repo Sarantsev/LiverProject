@@ -48,6 +48,7 @@ class TumorClassificationHead(nn.Module):
         img_drop: float = 0.3,          # p(zero the image branch) on train
         clin_drop: float = 0.15,        # p(zero the clinical branch) on train
         proj_dim: int = 128,            # projection for the supervised contrastive loss
+        decoder_dim: int = 0,
     ):
         super().__init__()
         if pool not in POOLS:
@@ -62,6 +63,8 @@ class TumorClassificationHead(nn.Module):
         # while the backbone still produces C channels. Everything downstream of the pooling
         # must size itself on img_dim, not on embed_dim.
         img_dim = embed_dim * (2 if pool == "masked_std" else 1)
+        self.decoder_dim = decoder_dim
+        img_dim += decoder_dim
         self.img_dim = img_dim
 
         # --- tabular encoder (no input LayerNorm: the columns are already z-scored on the
@@ -152,7 +155,7 @@ class TumorClassificationHead(nn.Module):
 
     # ------------------------------------------------------------------ forward
     def forward(self, embedding, mask=None, extra_feat=None, return_extras: bool = False,
-                return_proj: bool = False):
+                return_proj: bool = False, decoder_feat=None):
         """embedding (B,C,d,h,w) -> logits (B,num_classes).
 
         return_extras: also return {'proj', 'aux_img', 'aux_clin', 'gate'} (training).
@@ -164,6 +167,11 @@ class TumorClassificationHead(nn.Module):
             if mask is None:
                 raise ValueError(f"pool={self.pool!r} requires a mask (B,1,D,H,W).")
             img = self._masked_pool(embedding, mask)
+
+        if self.decoder_dim:
+            if decoder_feat is None or decoder_feat.shape != (img.size(0), self.decoder_dim):
+                raise ValueError("Missing or incompatible nnU-Net decoder vector")
+            img = torch.cat([img, decoder_feat.float()], dim=1)
 
         clin = None
         if self.extra_feat_dim > 0:

@@ -25,7 +25,7 @@ class LiverTumorClassifier(nn.Module):
                  pool: str = "masked", extra_feat_dim: int = 0,
                  clinical_hidden: int = 64, head: str = "gated", fuse_dim: int = 256,
                  img_drop: float = 0.3, clin_drop: float = 0.15,
-                 fusion_width: int = 256):
+                 fusion_width: int = 256, decoder_dim: int = 0):
         super().__init__()
         self.backbone = backbone
         self.n_phases = n_phases
@@ -35,7 +35,7 @@ class LiverTumorClassifier(nn.Module):
                                             num_classes=num_classes,
                                             hidden_dim=hidden_dim, dropout=dropout, pool=pool,
                                             extra_feat_dim=extra_feat_dim,
-                                            clinical_hidden=clinical_hidden, head=head,
+                                            clinical_hidden=clinical_hidden, head=head, decoder_dim=decoder_dim,
                                             fuse_dim=fuse_dim, img_drop=img_drop,
                                             clin_drop=clin_drop)
         # autocast inside forward: with DataParallel the replica threads do not inherit the
@@ -57,8 +57,8 @@ class LiverTumorClassifier(nn.Module):
         return self.phase_fusion.fuse_embeddings(embs, phase_present=phase_present)
 
     def forward(self, phases, phase_present=None, extra_feat=None, mask=None,
-                return_proj=False, return_extras=False):
+                return_proj=False, return_extras=False, decoder_feat=None):
         with torch.cuda.amp.autocast(enabled=self.amp_in_forward):
             fused, self.last_phase_weights = self.encode_multiphase(phases, phase_present)
-            return self.head(fused, mask=mask, extra_feat=extra_feat,
+            return self.head(fused, mask=mask, decoder_feat=decoder_feat, extra_feat=extra_feat,
                              return_proj=return_proj, return_extras=return_extras)

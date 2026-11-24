@@ -15,6 +15,8 @@ def forward_batch(model, batch, device, *, use_mask: bool, want_extras: bool = F
     kw = dict(phases=batch["phases"].to(device), phase_present=batch["phase_present"].to(device))
     if batch.get("clinical") is not None:
         kw["extra_feat"] = batch["clinical"].to(device)
+    if "decoder_feat" in batch:
+        kw["decoder_feat"] = batch["decoder_feat"].to(device)
     if use_mask:
         kw["mask"] = batch["mask"].to(device)
     if want_extras:

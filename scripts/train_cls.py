@@ -41,6 +41,7 @@ from liver_sppvr.baselines import BASELINES, build_baseline
 from liver_sppvr.data import MultiPhaseLiverDataset, collate_multiphase, load_manifest
 from liver_sppvr.models.cls_head import POOLS
 from liver_sppvr.models.multiphase import MODES as FUSION_MODES
+from liver_sppvr.data.decoder_features import load_decoder_features
 from liver_sppvr.data.clinical import feat_dim, load_clinical
 from liver_sppvr.data.dataset import ROI_MODES, load_pred_masks
 from liver_sppvr.train.build import (build_classifier, class_weights, load_config,
@@ -58,7 +59,7 @@ MASK_SOURCES = ("none", "gt", "pred")
 
 
 def train_fold(cfg, args, device, man, tr_ids, va_ids, labels_by_patient, work_dir, *,
-               clinical, pred_masks) -> dict:
+               clinical, pred_masks, decoder_features=None) -> dict:
     tcfg, pcfg = cfg["train"], cfg.get("preprocess", {})
     phases = cfg["multiphase"]["phases"]
     num_classes = len(args.class_names)
@@ -91,7 +92,7 @@ def train_fold(cfg, args, device, man, tr_ids, va_ids, labels_by_patient, work_d
     common = dict(class_names=args.class_names, class_merge=args.class_merge, phases=phases,
                   spatial_size=spec["spatial_size"], hu_window=spec["hu_window"],
                   normalize=spec["normalize"], spacing=spec.get("spacing"), roi=roi, roi_margin=pcfg.get("roi_margin", 0.5),
-                  mask_override=override, clinical=clinical)
+                  mask_override=override, clinical=clinical, decoder_features=decoder_features)
     train_ds = MultiPhaseLiverDataset(man, patient_ids=tr_ids, augment=tcfg.get("augment", False),
                                       mask_noise=(args.mask_noise if use_mask else 0.0), **common)
     val_ds = MultiPhaseLiverDataset(man, patient_ids=va_ids, **common)
@@ -192,6 +193,7 @@ def main() -> int:
     ap.add_argument("--finetune", default=None, help="dora|lora|frozen|full|partial (ours; default from config)")
     ap.add_argument("--mask-source", default=None, choices=list(MASK_SOURCES),
                     help="ours: none | gt | pred (default from config)")
+    ap.add_argument("--decoder-features", help="directory of fold-specific nnU-Net vectors")
     ap.add_argument("--pred-masks", default=None, help="pred_masks.csv (out-of-fold masks) for --mask-source pred")
     ap.add_argument("--mask-noise", type=float, default=None, help="train-time mask perturbation prob (default cfg)")
     ap.add_argument("--roi", default=None, choices=ROI_MODES,
@@ -292,8 +294,14 @@ def main() -> int:
         clinical = load_clinical(args.clinical_csv, tr_ids, exclude=args.clinical_exclude or ())     # z-scored on THIS fold's train ids
         wd = os.path.join(args.work_dir, f"fold{i}") if args.kfold > 1 else args.work_dir
         print(f"\n===== {args.run_name} fold {i+1}/{args.kfold} (train {len(tr_ids)}, val {len(va_ids)}) =====")
+        decoder_features = None
+        if args.decoder_features:
+            if not (args.model == "ours" and args.mask_source == "pred" and args.roi in (None, "pred")):
+                ap.error("--decoder-features requires --model ours --mask-source pred --roi pred")
+            decoder_features = load_decoder_features(args.decoder_features, i, tr_ids, va_ids, args.pred_masks)
+            cfg["classifier"]["decoder_dim"] = len(next(iter(decoder_features.values())))
         m = train_fold(cfg, args, device, man, tr_ids, va_ids, labels_by_patient, wd,
-                       clinical=clinical, pred_masks=pred_masks)
+                       clinical=clinical, pred_masks=pred_masks, decoder_features=decoder_features)
         m["fold"] = i
         results.append(m)
 

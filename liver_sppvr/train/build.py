@@ -73,7 +73,7 @@ def build_classifier(cfg: dict, device, *, backbone: str | None = None,
         bb, num_classes=num_classes, n_phases=len(mp["phases"]),
         fusion_mode=mp.get("fusion", "diff"), fusion_width=mp.get("fusion_width", 256),
         hidden_dim=ccfg["hidden_dim"],
-        dropout=ccfg["dropout"], pool=pool,
+        dropout=ccfg["dropout"], pool=pool, decoder_dim=ccfg.get("decoder_dim", 0),
         extra_feat_dim=clinical_dim, clinical_hidden=ccfg.get("clinical_hidden", 0),
         head=ccfg.get("head", "concat"),            # absent key = old checkpoint
         fuse_dim=ccfg.get("fuse_dim", 256),

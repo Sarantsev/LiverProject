@@ -25,6 +25,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from liver_sppvr.data import MultiPhaseLiverDataset, collate_multiphase, load_manifest
+from liver_sppvr.data.decoder_features import load_decoder_features
 from liver_sppvr.data.clinical import feat_dim, load_clinical
 from liver_sppvr.data.dataset import load_pred_masks
 from liver_sppvr.train.build import build_classifier, load_config, set_seed
@@ -50,6 +51,7 @@ def main() -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--cls-dir", required=True, help="train_cls.py work dir with fold{i}/best.pth (mask-source pred)")
+    ap.add_argument("--decoder-features", help="directory of fold-specific nnU-Net vectors")
     ap.add_argument("--pred-masks", required=True, help="Stage A out-of-fold pred_masks.csv")
     ap.add_argument("--clinical-csv", default=None)
     ap.add_argument("--kfold", type=int, default=5)
@@ -96,13 +98,17 @@ def main() -> int:
                                  clinical_dim=feat_dim(clinical), num_classes=num_classes)
         model.load_state_dict(ckpt["model"]); model.amp_in_forward = use_amp
         spec = model.backbone.preprocess_spec
+        decoder_features = None
+        if ckpt["config"]["classifier"].get("decoder_dim"):
+            decoder_features = load_decoder_features(args.decoder_features or targs["decoder_features"],
+                                                     i, tr_ids, va_ids, args.pred_masks)
         ds = MultiPhaseLiverDataset(man, class_names=class_names, phases=cfg["multiphase"]["phases"],
                                     spatial_size=spec["spatial_size"], hu_window=spec["hu_window"],
                                     normalize=spec["normalize"], spacing=spec.get("spacing"),
                                     class_merge=merge, patient_ids=va_ids,
                                     roi=targs.get("roi") or "pred",
                                     roi_margin=pcfg.get("roi_margin", 0.5),
-                                    mask_override=pred_masks, clinical=clinical)
+                                    mask_override=pred_masks, clinical=clinical, decoder_features=decoder_features)
         loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_multiphase,
                             num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
         print(f"\n===== cascade fold {i+1}/{args.kfold}: {len(ds)} OOF patients, "

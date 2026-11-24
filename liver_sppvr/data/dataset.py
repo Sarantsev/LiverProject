@@ -56,6 +56,7 @@ class MultiPhaseLiverDataset(Dataset):
         mask_override: Optional[dict] = None,
         mask_noise: float = 0.0,
         clinical: Optional[dict] = None,
+        decoder_features: Optional[dict] = None,
     ):
         if roi not in ROI_MODES:
             raise ValueError(f"roi must be one of {ROI_MODES}, got {roi!r}")
@@ -77,6 +78,7 @@ class MultiPhaseLiverDataset(Dataset):
         self.roi, self.roi_margin = roi, roi_margin
         self.mask_override = mask_override
         self.mask_noise = mask_noise
+        self.decoder_features = decoder_features
         self.clinical = clinical
         self.clinical_dim = len(next(iter(clinical.values()))) if clinical else 0
 
@@ -139,6 +141,8 @@ class MultiPhaseLiverDataset(Dataset):
         item = dict(phases=phases, mask=mask,
                     label=torch.tensor(rec["label"], dtype=torch.long),
                     phase_present=torch.tensor(present), patient_id=rec["patient_id"])
+        if self.decoder_features is not None:
+            item["decoder_feat"] = torch.from_numpy(self.decoder_features[rec["patient_id"]]).float()
         if self.clinical is not None:
             vec = self.clinical.get(rec["patient_id"])
             item["clinical"] = (torch.from_numpy(vec).float() if vec is not None
@@ -154,6 +158,8 @@ def collate_multiphase(batch: List[dict]) -> dict:
         phase_present=torch.stack([b["phase_present"] for b in batch], dim=0),
         patient_id=[b["patient_id"] for b in batch],
     )
+    if "decoder_feat" in batch[0]:
+        out["decoder_feat"] = torch.stack([b["decoder_feat"] for b in batch])
     if "clinical" in batch[0]:
         out["clinical"] = torch.stack([b["clinical"] for b in batch], dim=0)   # (B,F)
     return out
