@@ -70,7 +70,13 @@ def main() -> int:
     # the training run recorded its own task formulation; honour it
     _ck0 = torch.load(os.path.join(args.cls_dir, "fold0", "best.pth"), map_location="cpu")
     targs0 = _ck0.get("args", {})
-    merge = parse_class_merge(targs0.get("class_merge") or ccfg.get("class_merge"))
+    # train_cls stores the already expanded {original: target} mapping in args.
+    stored = targs0.get("class_merge")
+    if isinstance(stored, dict) and all(k in ccfg["class_names"] and isinstance(v, str)
+                                        for k, v in stored.items()):
+        merge = stored
+    else:
+        merge = parse_class_merge(stored or ccfg.get("class_merge"))
     class_names = merged_class_names(ccfg["class_names"], merge) if merge else ccfg["class_names"]
     num_classes = len(class_names)
     man = load_manifest(args.manifest or cfg["data"]["manifest"])
