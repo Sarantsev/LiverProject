@@ -93,7 +93,9 @@ def extract(paths, work):
         os.chdir(original)
 
 
-def probe(x, man, cfg, out):
+def probe(x, man, cfg, out, *, four_class_objective=False, direct_four=False):
+    from sklearn.metrics import f1_score
+
     names = cfg["classifier"]["class_names"]
     classes = merged_class_names(names, MERGE)
     labels = labels_from_manifest(man, names)
@@ -101,22 +103,34 @@ def probe(x, man, cfg, out):
     out.mkdir(exist_ok=True, parents=True)
     dump_splits(folds, out / "splits.json")
     y = pd.Series(labels)
+    target_names = classes if direct_four else names
+    to_four = np.array([classes.index(MERGE.get(c, c)) for c in target_names])
+    if direct_four:
+        y = y.map(lambda idx: classes.index(MERGE.get(names[idx], names[idx])))
+
+    def probabilities4(estimator, features):
+        raw = estimator.predict_proba(features)
+        result = np.zeros((len(features), len(classes)))
+        for j, idx in enumerate(estimator.classes_):
+            result[:, to_four[idx]] += raw[:, j]
+        return result
+
+    def score_four(estimator, features, target):
+        return f1_score(to_four[np.asarray(target)], probabilities4(estimator, features).argmax(1),
+                        labels=range(len(classes)), average="macro", zero_division=0)
+
     rows, scores = [], []
     for i, (train, val) in enumerate(folds):
         search = GridSearchCV(make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000)),
                               {"logisticregression__C": np.logspace(-4, 1, 11)}, cv=5,
-                              scoring="balanced_accuracy", error_score="raise")
+                              scoring=score_four if four_class_objective else "balanced_accuracy", error_score="raise")
         search.fit(x.loc[train], y.loc[train])
-        raw = search.predict_proba(x.loc[val])
-        prob = np.zeros((len(val), len(classes)))
-        for j, idx in enumerate(search.best_estimator_.classes_):
-            name = names[idx]
-            prob[:, classes.index(MERGE.get(name, name))] += raw[:, j]
+        prob = probabilities4(search.best_estimator_, x.loc[val])
         true = [classes.index(MERGE.get(names[labels[p]], names[labels[p]])) for p in val]
         pred = prob.argmax(axis=1)
         fold_scores = cls_metrics(true, pred, prob, len(classes))
         scores.append(dict(fold=i, **fold_scores))
-        joblib.dump(dict(model=search.best_estimator_, original_classes=names, classes=classes,
+        joblib.dump(dict(model=search.best_estimator_, original_classes=target_names, classes=classes,
                          merge=MERGE), out / f"fold{i}.joblib")
         for pid, yt, yp, pr in zip(val, true, pred, prob):
             rows.append(dict(patient_id=pid, fold=i, true=classes[yt], pred=classes[yp],
@@ -128,7 +142,7 @@ def probe(x, man, cfg, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("stage", choices=["extract", "probe", "all"])
+    ap.add_argument("stage", choices=["extract", "probe", "head-ablation", "all"])
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--config", default="configs/default.yaml")
     args = ap.parse_args()
@@ -136,7 +150,7 @@ def main():
     man = pd.read_csv(cfg["data"]["manifest"], dtype={"patient_id": str})
     paths = inputs(man, cfg["classifier"]["class_names"])
     work = args.work.resolve()
-    if args.stage != "probe":
+    if args.stage in ("extract", "all"):
         extract(paths, work)
     if args.stage != "extract":
         features = []
@@ -144,8 +158,14 @@ def main():
             vectors = [np.load(cache_path(work, pid, phase, Path(path).resolve()))
                        for pid, path in paths[phase].items()]
             features.append(np.stack(vectors))
-        probe(pd.DataFrame(features[2], index=paths.index), man, cfg, work / "portal")
-        probe(pd.DataFrame(np.hstack(features), index=paths.index), man, cfg, work / "fourphase")
+        for phase_set, matrix in [("portal", features[2]), ("fourphase", np.hstack(features))]:
+            frame = pd.DataFrame(matrix, index=paths.index)
+            if args.stage == "head-ablation":
+                for direct, name in [(False, "merge5"), (True, "direct4")]:
+                    probe(frame, man, cfg, work / "head_ablation" / phase_set / name,
+                          four_class_objective=True, direct_four=direct)
+            else:
+                probe(frame, man, cfg, work / phase_set)
 
 
 if __name__ == "__main__":
