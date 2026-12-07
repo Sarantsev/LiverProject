@@ -1,5 +1,6 @@
 """Cache frozen RADAR UNet liver tokens before proj1/2/3, using the pinned LAS inference."""
 import os
+import pickle
 import sys
 import tempfile
 from pathlib import Path
@@ -10,6 +11,52 @@ from torch import nn
 from torch.nn import functional as F
 
 from liver_sppvr.models.lora import DoRALinear
+
+
+def plain(t):
+    """Strip MONAI metadata before serializing a cache entry."""
+    return t if type(t) is torch.Tensor else t.as_subclass(torch.Tensor)
+
+
+def prepare_token(path):
+    """Read a local scan cache, converting legacy MONAI records once during prepare."""
+    def load(p):
+        return torch.load(p, map_location="cpu", weights_only=True)
+
+    try:
+        record = load(path)
+    except pickle.UnpicklingError as exc:
+        if "monai.data.meta_tensor.MetaTensor" not in str(exc):
+            raise
+        # Only the MONAI 1.4 / NumPy 1.x NIfTI metadata in our own cached scans.
+        # Keep the default restricted loader for model weights and optimizer state.
+        from monai.data import MetaTensor
+        from monai.utils.enums import MetaKeys, SpaceKeys, TraceKeys
+        numeric = {type(np.dtype(c)) for c in "?bBhHiIlLqQefd"}
+        allowed = [MetaTensor, MetaKeys, SpaceKeys, TraceKeys, np.ndarray, np.dtype,
+                   np.core.multiarray._reconstruct, np.core.multiarray.scalar, *numeric]
+        with torch.serialization.safe_globals(allowed):
+            record = load(path)
+    scales, query = record["scales"], record["query"]
+    if (len(scales) != 3 or query.shape != (256,) or
+            any(t.ndim != 2 or t.size(1) != w for t, w in zip(scales, (320, 320, 256)))
+            or not sum(map(len, scales))):
+        raise ValueError(f"Unexpected RADAR token layout: {path}")
+    convert = any(type(t) is not torch.Tensor for t in [query, *scales])
+    if convert:
+        clean = dict(query=plain(query).clone(), scales=[plain(t).clone() for t in scales])
+        tmp = path.with_suffix(f".{os.getpid()}.convert")
+        try:
+            torch.save(clean, tmp)
+            check = load(tmp)
+            for new, old in zip([check["query"], *check["scales"]], [query, *scales]):
+                if type(new) is not torch.Tensor or new.dtype != old.dtype or not torch.equal(new, plain(old)):
+                    raise ValueError(f"Token conversion changed tensor data: {path}")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        query = clean["query"]
+    return query, convert
 
 
 class LiverTail(nn.Module):
@@ -94,7 +141,7 @@ class Capture:
     def attention(self, module, args, output):
         if not torch.equal(args[0].reshape(-1), self.query):
             return
-        raw = [self.pending[i][0].flatten(1).T[flag].half().cpu()
+        raw = [plain(self.pending[i][0].flatten(1).T[flag].half().cpu())
                for i, flag in enumerate(self.select)]
         if sum(map(len, raw)) != args[1].shape[1] or not sum(map(len, raw)):
             raise ValueError("Liver token layout mismatch")
@@ -166,7 +213,7 @@ def extract(work, jobs, root, shard, shards):
                         if not torch.isfinite(replay).all() or F.cosine_similarity(replay, query, dim=0) < .9999:
                             raise ValueError(f"RADAR replay check failed: {source}")
                         # Frozen controls also consume the replay from these same fp16 tokens.
-                        save_atomic(dict(scales=raw, query=replay.clone()), dest)
+                        save_atomic(dict(scales=raw, query=plain(replay).clone()), dest)
                     if capture.records:
                         raise ValueError("Unmatched RADAR liver windows")
                 print(f"worker {shard}: {start+len(batch)}/{len(jobs)} cached", flush=True)

@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+import json
+import pickle
 
 import numpy as np
 import torch
@@ -50,6 +52,47 @@ class Tests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
         torch.set_num_threads(1)
+
+    def test_recover_failed_prepare_with_monai_cache(self):
+        from monai.data import MetaTensor
+        from monai.utils.enums import TraceKeys
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root/"out"
+            out.mkdir()
+            spec = dict(seed=42, digest="new")
+            (out/"protocol.json").write_text(json.dumps(dict(spec, digest="old")))
+            def meta(t):
+                return MetaTensor(t, meta={"dim": np.array([1, 2], dtype=np.int16)},
+                                  applied_operations=[{TraceKeys.CLASS_NAME: "Resize"}])
+            scales = [torch.randn(3, w).half() for w in (320, 320, 256)]
+            query = torch.randn(256)
+            paths = [root/f"{i}.pt" for i in range(4)]
+            for p in paths:
+                torch.save(dict(scales=list(map(meta, scales)), query=meta(query)), p)
+            with self.assertRaises(pickle.UnpicklingError):
+                train.read(paths[0])
+            train.prepare_queries([paths], out, spec)
+            self.assertEqual(json.loads((out/"protocol.json").read_text()), spec)
+            self.assertTrue(torch.equal(train.read(out/"queries.pt"), query.expand(1, 4, 256)))
+            for p in paths:
+                clean = train.read(p)
+                self.assertIs(type(clean["query"]), torch.Tensor)
+                for new, old in zip(clean["scales"], scales):
+                    self.assertIs(type(new), torch.Tensor)
+                    self.assertTrue(torch.equal(new, old))
+                self.assertFalse(train.prepare_token(p)[1])
+            with self.assertRaises(ValueError):
+                train.prepare_queries([paths], out, dict(spec, digest="other"))
+
+    def test_unknown_pickle_not_retried_unrestricted(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/"unknown.pt"
+            torch.save(dict(query=Path("unexpected")), p)
+            original = p.read_bytes()
+            with self.assertRaises(pickle.UnpicklingError):
+                train.prepare_token(p)
+            self.assertEqual(p.read_bytes(), original)
 
     def test_attention_capture_initialization_and_gradients(self):
         radar = FakeRadar().eval()

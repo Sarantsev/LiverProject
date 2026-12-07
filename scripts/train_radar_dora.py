@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import yaml
 
 import radar_probe as radar
-from radar_dora_tokens import LiverTail, extract, pad, save_atomic
+from radar_dora_tokens import LiverTail, extract, pad, prepare_token, save_atomic
 from liver_sppvr.train.losses import supcon_loss
 from liver_sppvr.train.metrics import cls_metrics, SUMMARY_KEYS
 from liver_sppvr.train.splits import make_kfold_splits
@@ -214,6 +214,40 @@ def report(out, ids, classes, folds, y):
     print(pd.DataFrame(paired).round(4).to_string(index=False))
 
 
+def prepare_queries(files, out, spec):
+    out.mkdir(exist_ok=True, parents=True)
+    protocol = out/"protocol.json"
+    if protocol.exists():
+        old = json.loads(protocol.read_text())
+        if old != spec:
+            # Older prepare wrote the protocol before reading the first token.
+            # Only recover a failed, otherwise empty run with identical inputs.
+            if (set(out.iterdir()) != {protocol} or dict(old, digest=spec["digest"]) != spec):
+                raise ValueError("Protocol changed. Use another --out")
+    elif any(out.iterdir()):
+        raise ValueError("Use a fresh output directory")
+    rows, converted = [], 0
+    for i, group in enumerate(files, 1):
+        row = []
+        for path in group:
+            try:
+                query, changed = prepare_token(path)
+            except Exception as exc:
+                raise RuntimeError(f"Cannot prepare RADAR cache {path}: {exc}") from exc
+            converted += int(changed)
+            row.append(query)
+        rows.append(torch.stack(row))
+        if i == 1 or i % 25 == 0 or i == len(files):
+            print(f"prepare {i}/{len(files)} patients, converted {converted} files", flush=True)
+    queries = torch.stack(rows)
+    if queries.shape != (len(files), 4, 256) or not torch.isfinite(queries).all():
+        raise ValueError("Invalid query cache")
+    tmp = protocol.with_suffix(".tmp")
+    tmp.write_text(json.dumps(spec, indent=2))
+    tmp.replace(protocol)
+    save_atomic(queries, out/"queries.pt")
+
+
 def main(args):
     work = args.work.resolve()
     paths, classes, y, folds = cohort(args.config, work)
@@ -233,19 +267,10 @@ def main(args):
                 rank=args.rank, supcon=args.supcon, digest=hashlib.sha256(
                     b"".join(p.read_bytes() for p in code+[root/"tail.pt"])).hexdigest())
     if args.stage == "prepare":
-        out.mkdir(exist_ok=True, parents=True)
-        if not (out/"protocol.json").exists():
-            if any(out.iterdir()):
-                raise ValueError("Use a fresh output directory")
-            (out/"protocol.json").write_text(json.dumps(spec, indent=2))
+        return prepare_queries(files, out, spec)
     if json.loads((out/"protocol.json").read_text()) != spec:
         raise ValueError("Protocol changed. Use another --out")
-    if args.stage == "prepare":
-        queries = torch.stack([torch.stack([read(p)["query"] for p in group]) for group in files])
-        if queries.shape != (len(y), 4, 256) or not torch.isfinite(queries).all():
-            raise ValueError("Invalid query cache")
-        save_atomic(queries, out/"queries.pt")
-    elif args.stage == "train":
+    if args.stage == "train":
         queries = read(out/"queries.pt")
         for f in range(args.worker, 5, args.workers):
             for mode in MODES:
