@@ -120,6 +120,17 @@ def run(args):
     good = np.isfinite(groups[1]).all(1)
     print(f"Usable AP-PVP: {good.sum()}/{len(ids)}", flush=True)
     names = ["expanded2", "ap_vp_stats", "ap_vp_stats_texture"]
+    probs = compare_groups(args.out, ids, classes, folds, y, portal, diff, matrices, settings, ref, groups, names)
+    contrast = args.out/"texture_vs_stats"
+    contrast.mkdir(exist_ok=True)
+    report(contrast, ids, classes, y, names[1:], probs[1:], folds)
+
+
+def compare_groups(out, ids, classes, folds, y, portal, diff, matrices, settings, ref, groups, names):
+    """Fit additions to Expanded2 with train-only scaling and inner penalty selection."""
+    import train_radar_spatial as spatial
+    from train_radar_regions import local, rr, report
+
     probs = np.full((3, len(ids), len(classes)), np.nan)
     probs[0] = ref
     for fold in range(5):
@@ -131,8 +142,11 @@ def run(args):
             _, base = spatial.base_logits(portal, diff, matrices, settings[fold], y, a)
             if final and not np.allclose(local.softmax(base[b], axis=1), ref[b], atol=1e-5):
                 raise ValueError("Expanded2 baseline mismatch")
-            valid = a[good[a]]
             for j, matrix in enumerate(groups):
+                good = np.isfinite(matrix).all(1)
+                valid = a[good[a]]
+                if len(valid) < 2:
+                    raise ValueError(f"Insufficient training features for {names[j+1]}")
                 scaler = local.StandardScaler().fit(matrix[valid])
                 z = np.zeros_like(matrix)
                 z[good] = scaler.transform(matrix[good]).clip(-5, 5)
@@ -149,10 +163,8 @@ def run(args):
                     else:
                         grid[penalty].append(local.f1_score(y[b], logits.argmax(1), average="macro"))
         print(f"Fold {fold+1}/5 complete", flush=True)
-    report(args.out, ids, classes, y, names, probs, folds)
-    contrast = args.out/"texture_vs_stats"
-    contrast.mkdir(exist_ok=True)
-    report(contrast, ids, classes, y, names[1:], probs[1:], folds)
+    report(out, ids, classes, y, names, probs, folds)
+    return probs
 
 
 if __name__ == "__main__":
