@@ -29,6 +29,26 @@ def measure(image, core, shell):
     return background, float(np.median(image[core])) - background
 
 
+def mask_on_portal(obj, ct, *, resample=False):
+    """Map portal voxel centres into source-mask coordinates using NIfTI affines."""
+    if len(obj.shape) != 3 or len(ct.shape) != 3:
+        raise ValueError("Expected 3D portal CT and mask")
+    arr = np.asarray(obj.dataobj)
+    if not np.isin(arr, [0, 1]).all():
+        raise ValueError(f"Expected binary mask: {obj.get_filename()}")
+    arr = arr.astype(bool)
+    if obj.shape == ct.shape and np.allclose(obj.affine, ct.affine, atol=1e-3, rtol=0):
+        return arr, False
+    if not resample:
+        raise ValueError(f"Tumor mask/portal geometry mismatch: {obj.get_filename()}")
+    if any(im.header.get_xyzt_units()[0] not in ("mm", "unknown") for im in (ct, obj)):
+        raise ValueError("Expected millimetre coordinates")
+    transform = np.linalg.solve(obj.affine, ct.affine)
+    mapped = ndimage.affine_transform(arr, transform[:3, :3], offset=transform[:3, 3],
+                                      output_shape=ct.shape, order=0, cval=False, prefilter=False)
+    return mapped, True
+
+
 def extract(image, mask, liver, delayed):
     import nibabel as nib
     import SimpleITK as sitk
@@ -36,15 +56,13 @@ def extract(image, mask, liver, delayed):
 
     row = dict(background=None, contrast=None, change=None, status="empty")
     ct = nib.load(image)
-    def read_mask(path):
-        obj = nib.load(path)
-        if obj.shape != ct.shape or not np.allclose(ct.affine, obj.affine, atol=1e-3, rtol=0):
-            raise ValueError(f"Mask/portal geometry mismatch: {path}")
-        arr = np.asarray(obj.dataobj)
-        if not np.isin(arr, [0, 1]).all():
-            raise ValueError(f"Expected binary mask: {path}")
-        return arr.astype(bool)
-    roi = reference_region(read_mask(mask), read_mask(liver), nib.affines.voxel_sizes(ct.affine))
+    lesion, _ = mask_on_portal(nib.load(mask), ct)
+    organ, changed = mask_on_portal(nib.load(liver), ct, resample=True)
+    row["liver_resampled"] = changed
+    if not organ.any():
+        row["status"] = "empty_liver_on_portal"
+        return row
+    roi = reference_region(lesion, organ, nib.affines.voxel_sizes(ct.affine))
     if roi is None:
         return row
     crop, core, shell = roi
@@ -119,6 +137,6 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
     args = parser.parse_args()
     args.work = args.work.resolve()
-    args.out = args.work/"liver_context"
+    args.out = args.work/"liver_context_v2"
     with threadpool_limits(limits=1):
         run(args)
