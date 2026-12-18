@@ -36,3 +36,19 @@ work/
 
 # Working notes, bibliography, results summaries -- kept locally, not published
 docs/
+
+# Local scans, manifests, model exports and patient-level predictions
+/data/
+/expanded2/
+/predictions/
+*.pt
+*.npz
+*.npy
+*.joblib
+*.log
+*.tar.gz
+*.dcm
+prediction.json
+per_patient.csv
+/LIVER_CLASSIFICATION_RESEARCH.md
+/MCT_LTDIAG_RESULTS.md

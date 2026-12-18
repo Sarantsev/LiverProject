@@ -7,12 +7,16 @@ export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREA
 work="${RADAR_WORK:-$PWD/work/radar}"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
+export TMPDIR="$work/tmp" HF_HOME="$work/huggingface" TORCH_HOME="$work/torch-cache"
+mkdir -p "$TMPDIR"
 repo="$work/damo-radar"
 py="$work/env/bin/python"
 radar_rev=0dbf0ece209b77d722588e5e7943014d3db48f7f
 study_rev=5f20dcdb023fa96b4a52acda97f1673ce38d9baf
 case "${1:-all}" in
  setup)
+    export PIP_NO_CACHE_DIR=1
+    df -h "$work"
     python3.10 -m venv "$work/env"
     "$py" -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
     "$py" -m pip install 'numpy<2' 'pandas<3' scikit-learn==1.7.2 joblib nibabel SimpleITK \
