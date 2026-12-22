@@ -32,6 +32,20 @@ class PatchTest(unittest.TestCase):
             self.assertEqual(len(set(row[:n].tolist())), n)
             self.assertTrue((row[n:] == rl.STOP).all())
 
+    def test_stop_bias_and_exhaustion(self):
+        net = rl.ActorCritic()
+        available = torch.arange(24)[None] < torch.tensor([[0], [1], [2], [24]])
+        env = torch.zeros(4, 4), torch.zeros(4, 24, 6), torch.zeros(4, 24, 4), available
+        with torch.no_grad():
+            net.actor.bias[-1] = 100
+            _, actions = rl.rollout(net, env)
+        self.assertEqual((actions != rl.STOP).sum(1).tolist(), [0, 1, 2, 2])
+        for row in actions[2:]:
+            self.assertNotEqual(row[0].item(), row[1].item())
+        loss = rl.rollout(net, env, torch.arange(4))
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+
     def test_screen(self):
         torch.set_num_threads(1)
         rng = np.random.default_rng(7)
@@ -69,6 +83,8 @@ class PatchTest(unittest.TestCase):
                 self.assertEqual(summary, (args.out/"summary.csv").read_bytes())
             actions = pd.read_csv(args.out/"actions.csv")
             self.assertEqual(actions.opened.iloc[0], 0)
+            self.assertTrue(actions.opened.iloc[1:].between(2, 8).all())
+            self.assertTrue((args.out/"random_8"/"per_patient.csv").exists())
             self.assertTrue((actions.available.iloc[1:] == 24).all())
 
 

@@ -2,7 +2,7 @@
 
 Actions 0..23 encode 8 octants per shell (0-2, 2-5, 5-10 mm).
 Octant bits 4,2,1 indicate positive R,A,S offsets from the main lesion centroid.
-Action 24 stops. Only features of opened patches enter the state.
+Action 24 stops after the minimum number of openings or exhaustion. Only features of opened patches enter the state.
 """
 import argparse
 import hashlib
@@ -23,8 +23,9 @@ from train_radar_regions import local, rr, report
 STOP = 24
 BUDGET = 8
 FEATURES = 6
-NAMES = ("expanded2", "core", "random_matched", "rl")
-COST = 0.001
+NAMES = ("expanded2", "core", "random_matched", "rl", "random_8")
+MIN_OPEN = 2
+ENTROPY = 0.005
 
 
 def patches(image, mask):
@@ -113,8 +114,8 @@ def rollout(net, env, labels=None):
     history, steps = [], []
     for _ in range(BUDGET):
         logits, value = net(base, scores, features, opened, available)
-        allowed = torch.cat([available & ~opened & active[:, None],
-                             torch.ones_like(active[:, None])], dim=1)
+        can_stop = ~active | (opened.sum(1) >= MIN_OPEN)
+        allowed = torch.cat([available & ~opened & active[:, None], can_stop[:, None]], dim=1)
         dist = torch.distributions.Categorical(logits=logits.masked_fill(~allowed, -1e9))
         action = dist.sample() if labels is not None else dist.logits.argmax(1)
         history.append(action)
@@ -124,7 +125,7 @@ def rollout(net, env, labels=None):
         updated = base + (delta * opened.unsqueeze(-1)).sum(1) / count
         if labels is not None:
             gain = (updated.log_softmax(1) - scores.log_softmax(1)).gather(1, labels[:, None])
-            reward = gain.squeeze(1) - COST*taken.float()
+            reward = gain.squeeze(1)
             steps.append((active, reward, value, dist.log_prob(action), dist.entropy()))
         scores = updated
         active = taken & (available & ~opened).any(1)
@@ -136,13 +137,12 @@ def rollout(net, env, labels=None):
         returns = reward + returns
         advantage = returns - value
         loss = loss + (active * (-logp*advantage.detach() + 0.5*advantage.square()
-                                 - 0.002*entropy)).mean()
+                                 - ENTROPY*entropy)).mean()
     return loss
 
 
-def random_control(env, history, seed):
+def random_control(env, count, seed):
     base, _, delta, available = env
-    count = (history != STOP).sum(1)
     rng = np.random.default_rng(seed)
     order = np.argsort(np.where(available, rng.random(available.shape), np.inf), axis=1)
     chosen = np.arange(STOP) < count[:, None]
@@ -179,12 +179,19 @@ def fit_fold(data, cfg, y, x, train, test, reference, args, fold):
     with torch.no_grad():
         prob, actions = rollout(net.eval(), tensors(outer))
     history = actions.cpu().numpy()
-    control = random_control(outer, history, args.seed + fold)
+    count = (history != STOP).sum(1)
+    available = outer[3].sum(1)
+    if np.any(count < np.minimum(available, MIN_OPEN)):
+        raise RuntimeError("Early STOP before minimum budget")
+    control = random_control(outer, count, args.seed + fold)
+    fixed = random_control(outer, np.minimum(available, BUDGET), args.seed + fold)
+    print(f"fold {fold}: opened {count.mean():.2f}, immediate stops {(count==0).sum()}, "
+          f"no patches {(available==0).sum()}", flush=True)
     core = local.softmax(outer[0], axis=1)
     policy = prob.cpu().numpy().astype(float)
     stopped = history[:, 0] == STOP
     policy[stopped] = core[stopped]
-    return np.stack([reference[test], core, control, policy]), history, state
+    return np.stack([reference[test], core, control, policy, fixed]), history, state
 
 
 def run(args):
@@ -235,7 +242,7 @@ def run(args):
     report(out, ids, classes, y, NAMES, probs, folds)
     control = out/"vs_random"
     control.mkdir(exist_ok=True)
-    report(control, ids, classes, y, NAMES[2:], probs[2:], folds)
+    report(control, ids, classes, y, NAMES[2:4], probs[2:4], folds)
 
 
 if __name__ == "__main__":
@@ -252,7 +259,7 @@ if __name__ == "__main__":
     if args.epochs < 1:
         parser.error("Expected positive epochs")
     args.work = args.work.resolve()
-    args.out = args.out or args.work/"rl_patches"
+    args.out = args.out or args.work/"rl_patches_v2"
     torch.set_num_threads(1)
     with threadpool_limits(limits=1):
         run(args)
