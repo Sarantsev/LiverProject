@@ -1,4 +1,7 @@
 import sys
+import json
+import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 
@@ -11,6 +14,32 @@ import train_radar_last_block as lb
 
 
 class LastBlockTest(unittest.TestCase):
+    def test_cache_reuse_checks_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(reuse_cache_from=root, out=root/"new")
+            (root/"protocol.json").write_text(json.dumps(dict(code="old", digest="abc")))
+            self.assertEqual(lb.cache_directory(args, {"digest": "abc"}), root.resolve()/"cache")
+            with self.assertRaises(ValueError):
+                lb.cache_directory(args, {"digest": "changed"})
+
+    def test_mixed_phase_shapes(self):
+        torch.manual_seed(12)
+        block = torch.nn.Conv3d(3, 4, 2, 2)
+        tail = lb.tokens.LiverTail([4,3,2], dim=8, heads=2).requires_grad_(False)
+        records = [dict(grid=torch.randn(3,4,h,4).half(), coarse=torch.arange(2*h)<=i,
+                        middle=torch.arange(16*h)<6, fine=torch.randn(i+1,2))
+                   for i,h in enumerate([4,6,4,8,6,4,8,6])]
+        mixed = lb.encode(block, tail, records, "cpu")
+        single = torch.cat([lb.encode(block, tail, [r], "cpu") for r in records])
+        torch.testing.assert_close(mixed, single)
+        for q in [mixed, single]:
+            q.square().sum().backward()
+            if q is mixed:
+                grad = block.weight.grad.clone()
+                block.zero_grad()
+        torch.testing.assert_close(grad, block.weight.grad)
+
     def test_matches_expanded2(self):
         rng = np.random.default_rng(12)
         rand = rng.standard_normal

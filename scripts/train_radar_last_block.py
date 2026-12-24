@@ -34,6 +34,20 @@ class Capture(tokens.Capture):
 
 
 def encode(block, tail, records, device):
+    # Keep the native grid and token masks. Padding before convolutions would
+    # alter boundary features. Restore patient/phase order before fusion.
+    buckets = {}
+    for i, record in enumerate(records):
+        buckets.setdefault(record["grid"].shape, []).append(i)
+    order = [i for group in buckets.values() for i in group]
+    outputs = [_encode_same_shape(block, tail, [records[i] for i in group], device)
+               for group in buckets.values()]
+    if len(outputs) == 1:
+        return outputs[0]
+    return torch.cat(outputs).index_select(0, torch.tensor(order, device=device).argsort())
+
+
+def _encode_same_shape(block, tail, records, device):
     grids = torch.stack([r["grid"] for r in records]).to(device, dtype=torch.float32)
     coarse = block(grids).flatten(2).transpose(1, 2)
     middle = grids.flatten(2).transpose(1, 2)
@@ -164,14 +178,31 @@ def fit(args, f, initial, tail, files, y, tr, va, p, w):
                        args.out/f"fold{f}.pt")
 
 
+def cache_directory(args, protocol):
+    if args.reuse_cache_from is None:
+        cache = args.out/"cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        return cache
+    source = args.reuse_cache_from.resolve()
+    if source == args.out:
+        raise ValueError("Use a separate --out for the new training protocol")
+    previous = json.loads((source/"protocol.json").read_text())
+    for key, value in protocol.items():
+        if previous.get(key) != value:
+            raise ValueError(f"Different Expanded2 inputs in source cache: {key}")
+    protocol["cache_source"] = str(source)
+    protocol["cache_code"] = previous["code"]
+    return source/"cache"
+
+
 def run(args):
     _, protocol, ids, classes, folds, y, portal, diff, matrices, _, ref = spatial.inputs(args)
     bundle = args.work/"expanded2"
     meta = json.loads((bundle/"model.json").read_text())
     if meta["classes"] != classes or tuple(meta["phases"]) != PHASES or meta["version"] != 1:
         raise ValueError("Unexpected Expanded2 bundle")
-    cache = args.out/"cache"
-    cache.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=True)
+    cache = cache_directory(args, protocol)
     heads = [bundle/f"head_{f}.npz" for f in range(5)]
     digest = hashlib.sha256()
     for path in [Path(__file__), Path(tokens.__file__), Path(expanded2.__file__), *heads]:
@@ -196,8 +227,11 @@ def run(args):
             expected = portal[i] if phase == "portal" else (
                 portal[i]+diff[i, spatial.rr.fusion.EXTRA.index(phase)])
             dest = cache/f"{i}_{phase}.pt"
+            if args.reuse_cache_from is not None and not dest.is_file():
+                raise FileNotFoundError(f"Incomplete source cache: {dest}")
             files[-1].append(dest)
             jobs.append((src, dest, expected))
+    print(f"Using cache {cache}")
     initial, tail = prepare(args.work, jobs, cache)
     torch.cuda.empty_cache()
     probs = np.full_like(ref, np.nan)
@@ -223,6 +257,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--reuse-cache-from", type=Path,
+                        help="Previous run directory with a complete stage-5 cache")
     args = parser.parse_args()
     args.work = args.work.resolve()
     args.out = (args.out or args.work/"last_block").resolve()
